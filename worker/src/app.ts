@@ -83,8 +83,9 @@ async function agentRoute(request: Request, url: URL, deps: Deps) {
     if (!scopes.length) return json({ error: "no scopes asked for" }, 400);
     // Every key is checked before any mints, so a refused one never leaves another widened.
     const asks = [];
-    for (const name of names) {
-      const { project, row } = await catalog.rowFor(caller, url.searchParams.get("project"), name);
+    const { project, rows } = await catalog.rowsFor(caller, url.searchParams.get("project"), names);
+    for (const name of new Set(names)) {
+      const row = rows.get(name)!;
       if (row.kind === "static") continue;
       const known = scopeNames(grants.config(row)), mine = scopes.filter((s) => known.includes(s));
       if (!mine.length) continue;
@@ -104,13 +105,11 @@ async function agentRoute(request: Request, url: URL, deps: Deps) {
     if (!names.length) names = (await catalog.visible(caller, url.searchParams.get("project"))).keys.map((k) => k.name);
     if (names.length > MAX_CHECKS) return json({ error: `at most ${MAX_CHECKS} keys per check` }, 400);
     const checks: Record<string, unknown> = {};
-    let project: string | null = null;
-    for (const name of names) {
-      const found = await catalog.rowFor(caller, url.searchParams.get("project"), name);
-      project = found.project;
-      const outcome = await checkKey(found.row.kind, JSON.parse(found.row.config || "{}"), await catalog.value(found.row), verifiers(deps));
+    const { project, rows } = await catalog.rowsFor(caller, url.searchParams.get("project"), names);
+    for (const name of new Set(names)) {
+      const row = rows.get(name)!, outcome = await checkKey(row.kind, JSON.parse(row.config || "{}"), await catalog.value(row), verifiers(deps));
       // A minted key is checked through its parent, not the child the caller holds; say so.
-      checks[name] = found.row.kind === "static" || outcome.status === "none" ? outcome : { ...outcome, of: "parent" };
+      checks[name] = row.kind === "static" || outcome.status === "none" ? outcome : { ...outcome, of: "parent" };
     }
     await catalog.auditBy(caller, "check", project, names);
     return json({ project, checks });

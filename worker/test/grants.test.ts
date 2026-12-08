@@ -1393,3 +1393,40 @@ test("an OIDC caller's mint and step-up name the subject it proved in the audit"
   assert.deepEqual(rows.map((a) => a.action).sort(), ["grant-mint", "grant-mint", "grant-step-up"]);
   assert.ok(rows.every((a) => a.actor === "dev" && a.via === sub), JSON.stringify(rows));
 });
+
+// Why counted: D1's primary sits in one region, so every sequential query is a cross-region round
+// trip for a caller elsewhere. A step-up that looked each key up on its own took 60+ of them for a
+// 30-key set and ran past the CLI's 15-second limit from a US runner against an APAC database.
+test("step-up and check take as many D1 round trips for 40 keys as for one", async () => {
+  const many = Array.from({ length: 40 }, (_, i) => `STATIC_${i}`);
+  const trips = async (path: string, body: (names: string[]) => unknown, names: string[]) => {
+    const s = await setup();
+    for (const n of many) await s.catalog.put(n.endsWith("0") ? "dev" : "global", n, "v");
+    await s.env();
+    let n = 0;
+    const db = s.db as any, prepare = db.prepare, batch = db.batch;
+    const counted = (st: any): any => ({ bind: (...a: unknown[]) => counted(st.bind(...a)), exec: () => st.exec(),
+      first: () => (n++, st.first()), all: () => (n++, st.all()), run: () => (n++, st.run()) });
+    db.prepare = (sql: string) => counted(prepare(sql));
+    db.batch = (stmts: any[]) => (n++, batch(stmts.map((x) => x.exec ? { exec: x.exec } : x)));
+    const r = await s.call("POST", path, s.dev, body(names));
+    assert.equal(r.status, 200, await r.clone().text());
+    return { n, body: await r.json() };
+  };
+  const up = (names: string[]) => ({ keys: [...names, "CLOUDFLARE_API_TOKEN"], scopes: ["workers:write"] });
+  const one = await trips("/v1/step-up", up, []), all = await trips("/v1/step-up", up, many);
+  assert.deepEqual(all.body.grants.map((g: any) => [g.name, g.scopes]), [["CLOUDFLARE_API_TOKEN", ["workers:read", "workers:write"]]]);
+  assert.equal(all.n, one.n);
+  const check = (names: string[]) => ({ keys: names });
+  const c1 = await trips("/v1/check", check, many.slice(0, 1)), c20 = await trips("/v1/check", check, many.slice(0, 20));
+  assert.deepEqual(Object.keys(c20.body.checks), many.slice(0, 20));
+  assert.equal(c20.n, c1.n);
+});
+
+test("step-up refuses unknown keys before anything mints, naming every one", async () => {
+  const s = await setup();
+  const r = await s.call("POST", "/v1/step-up", s.dev, { keys: ["CLOUDFLARE_API_TOKEN", "NOPE_A", "NOPE_B"], scopes: ["workers:write"] });
+  assert.equal(r.status, 404);
+  assert.match((await r.json()).error, /unknown keys: NOPE_A, NOPE_B/);
+  assert.equal(s.fake.minted.length, 0);
+});
