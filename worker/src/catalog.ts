@@ -613,19 +613,35 @@ export class Catalog {
 
   // The row `caller` reads for `name`: the most specific of deployment, project and global.
   async rowFor(caller: Caller, requested: string | null, name: string) {
-    const project = this.scopeFor(caller, requested);
-    checkName(name);
-    const row = await this.nearest(project, name);
-    if (!row) throw new Refused(404, `unknown keys: ${name}`);
-    return { project, row };
+    const { project, rows } = await this.rowsFor(caller, requested, [name]);
+    return { project, row: rows.get(name)! };
+  }
+
+  // The row `caller` reads for each of `names`, the most specific scope winning; a 404 naming every
+  // unknown one. One query for the whole set, never one per key or scope: D1's primary sits in one
+  // region, so each query from a caller far from it costs a cross-region round trip.
+  async rowsFor(caller: Caller, requested: string | null, names: string[]) {
+    const project = this.scopeFor(caller, requested), scopes = chain(project);
+    names.forEach(checkName);
+    const rows = names.length ? winners(await this.chainRows(scopes, names), scopes, names) : new Map<string, MintRow>();
+    const missing = names.filter((n) => !rows.has(n));
+    if (missing.length) throw new Refused(404, `unknown keys: ${missing.join(", ")}`);
+    return { project, rows };
   }
 
   async nearest(project: string | null, name: string) {
-    for (const scope of chain(project).reverse()) {
-      const row = await this.keyRow(scope, name);
-      if (row) return row;
-    }
-    return null;
+    const scopes = chain(project);
+    return winners(await this.chainRows(scopes, [name]), scopes, [name]).get(name) ?? null;
+  }
+
+  // Every row in `scopes` for `names` (all of them when more than a statement can bind; winners()
+  // drops the rest). D1 binds at most 100 values a statement.
+  private async chainRows(scopes: string[], names: string[]) {
+    const byName = scopes.length + names.length <= 100;
+    const { results } = await this.db.prepare(
+      `SELECT scope, name, kind, config, rev, iv, ciphertext FROM keys WHERE scope IN (${scopes.map(() => "?").join(",")})${byName ? ` AND name IN (${names.map(() => "?").join(",")})` : ""}`,
+    ).bind(...scopes, ...(byName ? names : [])).all<MintRow>();
+    return results;
   }
 
   // Deletes only while the row is still static, in the same statement: a caller token never deletes a
